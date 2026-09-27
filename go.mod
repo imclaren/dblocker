@@ -1,4 +1,4 @@
-module github.com/calmdocs/dblocker
+module github.com/imclaren/dblocker
 
 go 1.22.5
 
