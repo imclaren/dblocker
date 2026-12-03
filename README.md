@@ -2,171 +2,234 @@
 
 [![godoc](https://godoc.org/github.com/imclaren/dblocker?status.svg)](https://godoc.org/github.com/imclaren/dblocker)
 
-Golang database locker.  A simple library to lock a shared database session for each "user" or "id" behind what is effectively a RWMutex. 
+`github.com/imclaren/dblocker` is a Go library that gives each user, or
+each other identifier that the caller chooses, one shared database
+connection, and controls access to it as a `sync.RWMutex` would. Several
+readers of an identifier may hold its connection at once, while a writer
+holds it alone. The connection is a [database/sql](https://pkg.go.dev/database/sql)
+`*sql.DB` or an [sqlx](https://github.com/jmoiron/sqlx) `*sqlx.DB`. sqlx is a
+library that adds a set of extensions to Go's standard `database/sql`.
 
-Works with [sqlite](github.com/mattn/go-sqlite3), [postgres](github.com/lib/pq), and [mysql](github.com/go-sql-driver/mysql) by default.  Other databases can be easily added by using a custom [connectDBFunc](https://godoc.org/github.com/imclaren/dblocker).
+## Purpose
 
-The ReadGetDB and RWGetDB functions return a shared [database/sql](https://pkg.go.dev/database/sql) database.  The ReadGetDBx and RWGetDBx functions return a shared [sqlx](github.com/jmoiron/sqlx) database.  [sqlx](github.com/jmoiron/sqlx) is a library which provides a set of extensions on go's standard database/sql library.
+A server that handles many requests for the same user at once can run into
+the following problems:
 
-## Why?
+- SQLite fails when several sessions read and write the same file at the
+  same time;
+- Postgres refuses connections when too many are open, unless a pooler
+  such as [pgbouncer](https://www.pgbouncer.org) stands in front of it;
+- a sequence of statements for one user, mixed with other Go code, can be
+  interleaved with another request for the same user unless all of it runs
+  in one transaction.
 
-Allows:
-- simple access to sqlite without worrying about crashes due to concurrent reads and writes from multiple database sessions.
-- a simple mechanism to ensure that only one "user" or "id" accesses the database at any time, as if access for that "user" or "id" is locked behind a RWMutex.
-- database access such as multiple cuncurrent database select requests without also requiring the use of [pgbouncer](https://www.pgbouncer.org) for postgres or similar session access caching tools.
-- multiple sql commands (and other go code) can be run for a "user" or "id", while not worrying about concurrent access for that "user" or "id", and without needing to run all of the database commands in one database transaction.
+dblocker addresses these problems as follows:
 
-If you use a custom [connectDBFunc](https://godoc.org/github.com/imclaren/dblocker), you can also implement simple database sharding based on the "user" or "id" that you provide.
+- Each identifier has one connection, which is opened on the first request
+  and closed when no request for that identifier remains.
+- `ReadGetDB` and `ReadGetDBx` act as `RLock`. Any number of readers of an
+  identifier may hold its connection at once.
+- `RWGetDB` and `RWGetDBx` act as `Lock`. A writer holds the connection of
+  its identifier alone, so that several statements, and any Go code between
+  them, run without another request for that identifier, and without one
+  transaction around them all.
+- Each of these functions returns a cancel function, which acts as
+  `Unlock` or `RUnlock`.
 
-## Example
-```
+With a custom connect function, the library can also shard the database by
+identifier, by opening the connection for each identifier on a different
+database.
+
+## When to use it and when not to
+
+Use it when all of the following are true:
+
+- one process makes all of the requests that must be kept apart;
+- the requests divide naturally by an identifier, such as a user;
+- the database is SQLite, Postgres or MySQL, or the caller supplies a
+  function that connects to another database.
+
+Do not use it in these cases:
+
+- **Several processes or machines share the database.** The locks exist in
+  the memory of one process only.
+- **Writers of different identifiers share one SQLite file.** The lock
+  applies to one identifier. Writers of different identifiers each have
+  their own connection and can write to the file at the same time, which
+  is the situation that SQLite handles badly (see
+  [Limitations](#limitations)).
+- **A transaction is enough.** If all of the statements for a request can
+  run in one transaction, the database already keeps them apart.
+
+## Installation
+
+    go get github.com/imclaren/dblocker
+
+The module declares Go 1.22.5 and depends on `github.com/jmoiron/sqlx` and
+`github.com/DATA-DOG/go-sqlmock`. It does not include a database driver.
+The program imports the driver for its database, such as
+`github.com/mattn/go-sqlite3` for `sqlite3`, `github.com/lib/pq` for
+`postgres` or `github.com/go-sql-driver/mysql` for `mysql`.
+
+## Usage
+
+The following program stores a file name for user 123 with exclusive
+access, and then reads it back with shared access. It was run against the
+library with `github.com/mattn/go-sqlite3` v1.14.33, and it printed
+`[{123 notes.txt}]`.
+
+```go
 import (
-    "fmt"
-    "strconv"
+	"context"
+	"fmt"
+	"log"
 
-    "github.com/imclaren/dblocker"
-    "github.com/google/uuid"
+	"github.com/imclaren/dblocker"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 type File struct {
-	ID      int64   `db:"id"`
-    	UserID  int64   `db:"user_id"`
-	Name    string  `db:"name"`
+	UserID string `db:"user_id"`
+	Name   string `db:"name"`
 }
 
 func main() {
-    debug := false
-    driverName := sqlite3
-    dataSourceName := "/path/to/sql.db"
-    userID := "123"
-    oldFileName := "file 27"
-    newFileName := "newFile.txt"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-    ctx, cancel := context.WithCancel(context.Backgound())
-    defer cancel()
-
-    // Create a dbStore
-    // with a default unlockTimeout for waiting for access to the database of 2 minutes, and
-    // with a default statemenTimeout for database sessions of 4 minutes (where the database supports statement timeouts).
-    dbStore, err := dblocker.New(ctx, driverName, dataSourceName, debug)
-    if err != nil {
-        panic(err)
-    }
-
-    // Create database table using RWGetDBx and insert 50 rows.
-    err = createTableAndInsertRows(ctx, dbStore, userID)
-    if err != nil {
-        panic(err)
-    }
-
-    // Allow user 123 to get a list of files from the database using ReadGetDBx.
-    // Concurrent read access to the database for user 123 is permitted.
-    files, err := getFiles(ctx, dbStore, userID)
-    if err != nil {
-        panic(err)
-    }
-    fmt.Println(files)
-    
-    // Allow user 123 to update a database entry using RWGetDBx.
-    // No concurrent access to the database for that user is permitted.
-    err = updateFileName(ctx, userID, oldFileName, newFileName)
-    if err != nil {
-        panic(err)
-    }
-
-    // Run 20 concurrent goroutines
-    // Using new database connections instead of dblocker here would break
-    // sqlite due to concurrent reads and writes and
-    // postgres due to too many concurrent database connections
-    for i := 1; i <= 20; i++ {
-        go func() {
-            files, err := getFiles(ctx, dbStore, userID)
-            if err != nil {
-                panic(err)
-            }
-            fmt.Println(files)
-
-            err = updateFileName(ctx, userID, oldFileName, newFileName)
-            if err != nil {
-                panic(err)
-            }
-        }
-    }
-}
-
-func createTableAndInsertRows(ctx context.Context, dbStore *dblocker.Store, userID string) (err error) {
-
-    // Get exclusive access the shared database session
-    cancelDB, db, err := dbStore.RWGetDBx(userID, ctx, "create database")
-    if err != nil {
-        return err
-    }
-    defer cancelDB()
-
-    // Create table if it does not exist
-    _, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS files (id TEXT, user_id TEXT, file_id TEXT, name TEXT);")
-    if err != nil {
-        return err
-    }
-
-    // Insert 50 rows into the database
-    for i := 1; i <= 50; i++ {
-
-	// Create new fid using uuidv7
-	newUUID, err := uuid.NewV7()
+	// The store waits up to 2 minutes for access to a database. SQLite
+	// has no statement timeout.
+	store, err := dblocker.New(ctx, "sqlite3", "/path/to/files.db", false)
 	if err != nil {
-		return err
+		log.Fatal(err)
 	}
-	// Insert
-        _, err = db.ExecContext(
-            ctx,
-            db.Rebind("insert into files(id, user_id, name) values(?, ?, ?)"),
-            newUUID.String(),
-            userID,
-            fmt.Sprintf("file %d", i),
-        )
-    }
+	userID := "123"
 
-    return err
-}
+	// A writer has exclusive access to the database of user 123.
+	release, db, err := store.RWGetDBx(userID, ctx, "add files")
+	if err != nil {
+		log.Fatal(err)
+	}
+	_, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS files (user_id TEXT, name TEXT)")
+	if err == nil {
+		_, err = db.ExecContext(ctx, db.Rebind("INSERT INTO files (user_id, name) VALUES (?, ?)"), userID, "notes.txt")
+	}
+	release()
+	if err != nil {
+		log.Fatal(err)
+	}
 
-func getFiles(ctx context.Context, dbStore *dblocker.Store, userID string) (files []File, err error) {
-
-    // Multiple ReadGetDBx calls can access the shared database session concurrently
-    cancelDB, db, err := dbStore.ReadGetDBx(userID, ctx, "get files")
-    if err != nil {
-        return err
-    }
-    defer cancelDB()
-
-    err = db.SelectContext(
-        ctx,
-        &files,
-        db.Rebind("SELECT * from files WHERE user_id = ?"),
-        userID,
-    )
-    if err != nil {
-        return nil, err
-    }
-    return files, nil
-}
-
-func updateFileName(ctx context.Context, userID string, oldFileName string, newFileName string) (err error) {
-    
-    // Get exclusive access the shared database session
-    cancelDB, db, err := dbStore.RWGetDBx(userID, ctx, "update file name")
-    if err != nil {
-        return err
-    }
-    defer cancelDB()
-
-    _, err = db.ExecContext(
-        ctx,
-        db.Rebind("update files set name = ? WHERE user_id = ? AND name = ?"),
-        newFileName,
-        userID,
-        oldFileName,
-    )
-    return err
+	// Readers of user 123 may hold the database at the same time.
+	release, db, err = store.ReadGetDBx(userID, ctx, "list files")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer release()
+	var files []File
+	err = db.SelectContext(ctx, &files, db.Rebind("SELECT user_id, name FROM files WHERE user_id = ?"), userID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(files)
 }
 ```
+
+Many goroutines can make such requests at once. Opening a new connection
+for each of them instead would break SQLite through concurrent reads and
+writes, and Postgres through too many connections.
+
+The examples in `example_test.go` show the order of locking with the
+`mock` driver, and `go test` runs them.
+
+### Creating a store
+
+| Function | Connect function | Wait for access | Statement timeout |
+| --- | --- | --- | --- |
+| `New` | `DefaultConnectDBFunc` | 2 minutes | 4 minutes for `postgres` and `mysql`, none for others |
+| `NewWithUnlockAndStatementTimeouts` | `DefaultConnectDBFunc` | given | given |
+| `NewWithConnectDBFuncAndTimeouts` | given | given | given |
+
+- **The wait for access**, `UnlockTimeout`, limits how long a request may
+  wait for its connection. It also limits how long the request may hold the
+  connection (see [Limitations](#limitations)). `nil` means no limit.
+- **The statement timeout** is set on each new connection with
+  `SET statement_timeout` for `postgres` and
+  `SET SESSION MAX_EXECUTION_TIME` for `mysql`. A store with a statement
+  timeout and any other driver name is refused with an error.
+- **`DefaultConnectDBFunc`** connects to `sqlite3`, `postgres` and `mysql`
+  with `sqlx.ConnectContext`, and to `mock`, which is an in-memory
+  [go-sqlmock](https://github.com/DATA-DOG/go-sqlmock) database for tests.
+  It ignores the identifier. A custom connect function has the same
+  signature, receives the identifier, and can use it to choose a shard.
+- **`debug`** set to true prints each request, and then a line every 2
+  seconds while the request is open, to standard output.
+
+If a connection fails, the store tries again every 2 seconds for up to half
+of `UnlockTimeout`, or for 1 minute when there is no `UnlockTimeout`, and
+prints each error to standard output. It then returns the last connect
+error to every waiting request, and the next request starts afresh.
+
+### Getting a connection
+
+Each function takes the identifier, a context and a tag, which names the
+request in debug output. Each returns a cancel function, which must be
+called to release the connection, and the connection.
+
+| Function | Returns | Acts as |
+| --- | --- | --- |
+| `ReadGetDB` | the shared `*sql.DB` | `RLock` |
+| `ReadGetDBx` | the shared `*sqlx.DB` | `RLock` |
+| `RWGetDB` | the shared `*sql.DB` | `Lock` |
+| `RWGetDBx` | the shared `*sqlx.DB` | `Lock` |
+| `RWGetDBWithTimeout` | a new `*sql.DB` with the given statement timeout | `Lock` |
+| `RWGetDBxWithTimeout` | a new `*sqlx.DB` with the given statement timeout | `Lock` |
+
+## Testing
+
+Run every test, including the examples, with the following command. It
+takes about 26 seconds, because the tests wait for connection retries.
+
+    go test ./...
+
+Run them with the race detector with the following command.
+
+    go test -race ./...
+
+The tests use the `mock` driver and need no database.
+
+## Limitations
+
+- **A lock lasts no longer than `UnlockTimeout`.** The time limit runs from
+  the moment of the request, and the lock is released when it expires,
+  whether or not the cancel function has been called. A writer whose work
+  takes longer than the limit, 2 minutes by default, loses its exclusive
+  access without being told, while it can still use the connection.
+- **The cancel function must be called.** Until it is called, or until the
+  time limit expires, every writer of that identifier waits, and the
+  connection stays open.
+- **Locks are not re-entrant.** A goroutine that holds the connection of an
+  identifier and asks for it again as a writer waits until its own lock
+  expires, as it would with a `sync.RWMutex`.
+- **Locks apply to one identifier.** Requests for different identifiers run
+  at the same time, each on its own connection, even when the connections
+  lead to the same SQLite file.
+- **A connection serves only one burst of requests.** The connection of an
+  identifier is closed as soon as no request for it remains, and the next
+  request opens a new one.
+- **`RWGetDBWithTimeout` and `RWGetDBxWithTimeout` leave their connection
+  open.** They open a new connection, which the cancel function does not
+  close. The caller must close it.
+- **The statement timeout may not cover every statement.** A `*sql.DB` is a
+  pool of connections, and the `SET` statement that applies the timeout
+  runs on one of them. Statements that run on other connections of the
+  pool do not have the timeout.
+- **A statement timeout needs a known driver name.** A store with a
+  statement timeout is refused for any driver name other than `postgres`
+  and `mysql`, even when a custom connect function would support it.
+- **The library prints to standard output.** Connection errors are always
+  printed, and requests are printed when `debug` is true.
+
+## Licence
+
+The library is released under the MIT licence. The terms are in
+[LICENSE](LICENSE).
