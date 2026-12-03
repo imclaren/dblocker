@@ -143,15 +143,20 @@ The examples in `example_test.go` show the order of locking with the
 
 ### Creating a store
 
-| Function | Connect function | Wait for access | Statement timeout |
-| --- | --- | --- | --- |
-| `New` | `DefaultConnectDBFunc` | 2 minutes | 4 minutes for `postgres` and `mysql`, none for others |
-| `NewWithUnlockAndStatementTimeouts` | `DefaultConnectDBFunc` | given | given |
-| `NewWithConnectDBFuncAndTimeouts` | given | given | given |
+| Function | Connect function | Wait for access | Hold limit | Statement timeout |
+| --- | --- | --- | --- | --- |
+| `New` | `DefaultConnectDBFunc` | 2 minutes | 30 minutes | 4 minutes for `postgres` and `mysql`, none for others |
+| `NewWithUnlockAndStatementTimeouts` | `DefaultConnectDBFunc` | given | 30 minutes, or none when the wait has no limit | given |
+| `NewWithConnectDBFuncAndTimeouts` | given | given | 30 minutes, or none when the wait has no limit | given |
 
 - **The wait for access**, `UnlockTimeout`, limits how long a request may
-  wait for its connection. It also limits how long the request may hold the
-  connection (see [Limitations](#limitations)). `nil` means no limit.
+  wait for its lock. A request that waits longer fails with
+  `context.DeadlineExceeded`. `nil` means no limit.
+- **The hold limit**, `HoldTimeout`, limits how long a lock is held after
+  it is granted. It exists so that a caller that never calls its cancel
+  function cannot stop every later request. When it runs out, the lock is
+  released and the release is logged with the request's tag. The field can
+  be changed after the store is made, and `nil` means no limit.
 - **The statement timeout** is set on each new connection with
   `SET statement_timeout` for `postgres` and
   `SET SESSION MAX_EXECUTION_TIME` for `mysql`. A store with a statement
@@ -199,17 +204,16 @@ The tests use the `mock` driver and need no database.
 
 ## Limitations
 
-- **A lock lasts no longer than `UnlockTimeout`.** The time limit runs from
-  the moment of the request, and the lock is released when it expires,
-  whether or not the cancel function has been called. A writer whose work
-  takes longer than the limit, 2 minutes by default, loses its exclusive
-  access without being told, while it can still use the connection.
-- **The cancel function must be called.** Until it is called, or until the
-  time limit expires, every writer of that identifier waits, and the
-  connection stays open.
+- **The hold limit does not tell the holder.** A lock held for longer than
+  `HoldTimeout`, 30 minutes by default, is released and the release is
+  logged, but the holder can still use the connection. Work that may take
+  longer must use a store with a longer limit.
+- **The cancel function must be called.** Until it is called, until the
+  context of the request ends, or until the hold limit runs out, every
+  writer of that identifier waits, and the connection stays open.
 - **Locks are not re-entrant.** A goroutine that holds the connection of an
-  identifier and asks for it again as a writer waits until its own lock
-  expires, as it would with a `sync.RWMutex`.
+  identifier and asks for it again as a writer waits until its wait for
+  access runs out, as it would deadlock with a `sync.RWMutex`.
 - **Locks apply to one identifier.** Requests for different identifiers run
   at the same time, each on its own connection, even when the connections
   lead to the same SQLite file.

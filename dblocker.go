@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -19,12 +20,24 @@ type Store struct {
 	m             map[interface{}]*Group
 	connectDBFunc func(ctx context.Context, id interface{}, driverName, dataSourceName string, statementTimeout *time.Duration) (db *sqlx.DB, err error)
 
-	DriverName       string
-	DataSourceName   string
-	UnlockTimeout    *time.Duration
+	DriverName     string
+	DataSourceName string
+	// UnlockTimeout limits how long a request waits for the lock. Nil
+	// means no limit.
+	UnlockTimeout *time.Duration
+	// HoldTimeout limits how long a lock is held after it is granted, so
+	// that a caller that never calls its cancel function cannot stop every
+	// later request. When it runs out, the lock is released and the release
+	// is logged; the holder is not told, so it should be far longer than any
+	// legitimate hold. Nil means no limit.
+	HoldTimeout      *time.Duration
 	StatementTimeout *time.Duration
 	debug            bool
 }
+
+// DefaultHoldTimeout is the hold limit of a store made with a limit on the
+// wait for the lock.
+const DefaultHoldTimeout = 30 * time.Minute
 
 // Request is a database access request
 type Request struct {
@@ -109,6 +122,14 @@ func NewWithConnectDBFuncAndTimeouts(
 		}
 	}
 
+	// A store with a limit on the wait also has a limit on the hold. A
+	// store with no limits keeps none.
+	var holdTimeout *time.Duration
+	if unlockTimeout != nil {
+		d := DefaultHoldTimeout
+		holdTimeout = &d
+	}
+
 	return &Store{
 		Ctx:              ctx,
 		m:                make(map[interface{}]*Group),
@@ -116,6 +137,7 @@ func NewWithConnectDBFuncAndTimeouts(
 		DriverName:       driverName,
 		DataSourceName:   dataSourceName,
 		UnlockTimeout:    unlockTimeout,
+		HoldTimeout:      holdTimeout,
 		StatementTimeout: statementTimeout,
 		debug:            debug,
 	}, nil
@@ -182,52 +204,66 @@ func (s *Store) ReadGetDBx(id interface{}, ctx context.Context, tag string) (can
 
 func (s *Store) waitGetDB(id interface{}, accessType string, parentCtx context.Context, tag string, statementTimeout *time.Duration) (cancel context.CancelFunc, db *sqlx.DB, err error) {
 
-	// Create context.
-	// ctxCancel is a local copy for the goroutine below: the named return
-	// value cancel is written by every return statement, which would race
-	// with the goroutine reading it.
-	var ctx context.Context
-	var ctxCancel context.CancelFunc
-	if s.UnlockTimeout == nil {
-		ctx, ctxCancel = context.WithCancel(parentCtx)
-	} else {
-		ctx, ctxCancel = context.WithTimeout(parentCtx, *s.UnlockTimeout)
-	}
-	cancel = ctxCancel
-
 	// Check accessType
 	switch accessType {
-	case "rw":
-	case "rwseparate":
-	case "read":
+	case "rw", "rwseparate", "read":
 	default:
-		ctxCancel()
 		return nil, nil, fmt.Errorf("unknown access type error: %s", accessType)
 	}
 
-	// Cancel context when done
+	// Two contexts. waitCtx limits the wait for the lock to UnlockTimeout.
+	// lockCtx is the lock's lifetime: the group holds the lock until it
+	// ends, which is when the caller calls cancel, when parentCtx or the
+	// store's context ends, or when HoldTimeout runs out after the lock is
+	// granted. The time spent waiting therefore never shortens the hold,
+	// and a lock in use is never taken from its holder by the wait's limit.
+	var waitCtx context.Context
+	var cancelWait context.CancelFunc
+	if s.UnlockTimeout == nil {
+		waitCtx, cancelWait = context.WithCancel(parentCtx)
+	} else {
+		waitCtx, cancelWait = context.WithTimeout(parentCtx, *s.UnlockTimeout)
+	}
+	lockCtx, cancelLock := context.WithCancel(parentCtx)
+	var holdTimer *time.Timer
+	var holdMu sync.Mutex
+	cancel = func() {
+		holdMu.Lock()
+		if holdTimer != nil {
+			holdTimer.Stop()
+		}
+		holdMu.Unlock()
+		cancelLock()
+		cancelWait()
+	}
+
+	// Release the lock when the store's context ends.
 	go func() {
 		if s.debug {
 			fmt.Println(fmt.Sprintf("dblocker: %s", accessType), tag)
-			tickerCancel := s.ticker(ctx, tag)
+			tickerCancel := s.ticker(lockCtx, tag)
 			defer tickerCancel()
 		}
 
 		select {
 		case <-s.Ctx.Done():
-			ctxCancel()
-		case <-ctx.Done():
-			ctxCancel()
+			cancelLock()
+		case <-lockCtx.Done():
 		}
 	}()
+
+	// fail releases the lock, if it was granted, and returns err.
+	fail := func(err error) (context.CancelFunc, *sqlx.DB, error) {
+		cancel()
+		return nil, nil, err
+	}
 
 	// Add new Group to the Store map if required
 	s.Lock()
 	g, ok := s.m[id]
 	if !ok {
 		s.m[id] = &Group{
-			requestCount: 0,
-			//DB:		nil,
+			requestCount:  0,
 			rwRequestCh:   make(chan Request),
 			readRequestCh: make(chan Request),
 			dbCh:          make(chan *sqlx.DB),
@@ -247,41 +283,18 @@ func (s *Store) waitGetDB(id interface{}, accessType string, parentCtx context.C
 		s.Unlock()
 	}()
 
-	// Send request and wait
-	switch accessType {
-	case "rw", "rwseparate":
-		select {
-		case g.rwRequestCh <- Request{ctx: ctx}:
-		case <-s.Ctx.Done():
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, s.Ctx.Err()
-		case <-ctx.Done():
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, ctx.Err()
-		}
-	case "read":
-		select {
-		case g.readRequestCh <- Request{ctx: ctx}:
-		case <-s.Ctx.Done():
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, s.Ctx.Err()
-		case <-ctx.Done():
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, ctx.Err()
-		}
-	default:
-		if cancel != nil {
-			cancel()
-		}
-		return nil, nil, fmt.Errorf("unknown access type error: %s", accessType)
+	// Send request and wait. The group accepts a request only when it can
+	// grant the lock, and holds the lock from then until lockCtx ends.
+	requestCh := g.readRequestCh
+	if accessType != "read" {
+		requestCh = g.rwRequestCh
+	}
+	select {
+	case requestCh <- Request{ctx: lockCtx}:
+	case <-s.Ctx.Done():
+		return fail(s.Ctx.Err())
+	case <-waitCtx.Done():
+		return fail(waitCtx.Err())
 	}
 
 	// Get database
@@ -289,12 +302,9 @@ func (s *Store) waitGetDB(id interface{}, accessType string, parentCtx context.C
 	case "rwseparate":
 
 		// Get new database connection (immediately)
-		db, err = s.connectDBFunc(ctx, id, s.DriverName, s.DataSourceName, statementTimeout)
+		db, err = s.connectDBFunc(waitCtx, id, s.DriverName, s.DataSourceName, statementTimeout)
 		if err != nil {
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, err
+			return fail(err)
 		}
 	case "rw", "read":
 
@@ -302,15 +312,9 @@ func (s *Store) waitGetDB(id interface{}, accessType string, parentCtx context.C
 		select {
 		case db = <-g.dbCh:
 		case <-s.Ctx.Done():
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, s.Ctx.Err()
-		case <-ctx.Done():
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, ctx.Err()
+			return fail(s.Ctx.Err())
+		case <-waitCtx.Done():
+			return fail(waitCtx.Err())
 		}
 
 		// A nil db means the group's database connect failed (see
@@ -319,13 +323,21 @@ func (s *Store) waitGetDB(id interface{}, accessType string, parentCtx context.C
 		// written once before any nil db is sent on g.dbCh, so the
 		// channel receive above orders the read after the write.
 		if db == nil {
-			if cancel != nil {
-				cancel()
-			}
-			return nil, nil, fmt.Errorf("dblocker connect error: %w", g.connectErr)
+			return fail(fmt.Errorf("dblocker connect error: %w", g.connectErr))
 		}
-	default:
-		return nil, nil, fmt.Errorf("unknown access type error: %s", accessType)
+	}
+
+	// The lock is granted. The wait's limit no longer applies, and the hold
+	// limit starts.
+	cancelWait()
+	if s.HoldTimeout != nil {
+		limit := *s.HoldTimeout
+		holdMu.Lock()
+		holdTimer = time.AfterFunc(limit, func() {
+			log.Printf("dblocker: the %s lock on %v (%s) was held for longer than %v, so it was released.", accessType, id, tag, limit)
+			cancelLock()
+		})
+		holdMu.Unlock()
 	}
 
 	// Return cancelFunc and database
