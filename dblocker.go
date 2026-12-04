@@ -165,6 +165,7 @@ func (s *Store) RWGetDBx(id interface{}, ctx context.Context, tag string) (cance
 // RWGetDBWithTimeout returns a new database session (*sql.DB) for the specified id with a custom session timeout.
 // RWGetDBWithTimeout acts like Lock() for a RWMutex for the specified id.
 // All other RWGetDB, RWGetDBWithTimeout, and ReadDB function calls will wait for access to the database for the specified id until the returned cancel() function is called.
+// The returned cancel() function also closes the new database session.
 func (s *Store) RWGetDBWithTimeout(id interface{}, ctx context.Context, tag string, statementTimeout *time.Duration) (cancel context.CancelFunc, db *sql.DB, err error) {
 	cancel, sqlxDB, err := s.waitGetDB(id, "rwseparate", ctx, tag, statementTimeout)
 	if err != nil {
@@ -177,6 +178,7 @@ func (s *Store) RWGetDBWithTimeout(id interface{}, ctx context.Context, tag stri
 // github.com/jmoiron/sqlx is a library which provides a set of extensions on go's standard database/sql library.
 // RWGetDBWithTimeout acts like Lock() for a RWMutex for the specified id.
 // All other RWGetDB, RWGetDBWithTimeout, and ReadDB function calls will wait for access to the database for the specified id until the returned cancel() function is called.
+// The returned cancel() function also closes the new database session.
 func (s *Store) RWGetDBxWithTimeout(id interface{}, ctx context.Context, tag string, statementTimeout *time.Duration) (cancel context.CancelFunc, db *sqlx.DB, err error) {
 	return s.waitGetDB(id, "rwseparate", ctx, tag, statementTimeout)
 }
@@ -305,6 +307,16 @@ func (s *Store) waitGetDB(id interface{}, accessType string, parentCtx context.C
 		db, err = s.connectDBFunc(waitCtx, id, s.DriverName, s.DataSourceName, statementTimeout)
 		if err != nil {
 			return fail(err)
+		}
+
+		// The connection belongs to this request alone, so the caller's
+		// cancel function closes it after it releases the lock.
+		separateDB := db
+		var closeOnce sync.Once
+		releaseLock := cancel
+		cancel = func() {
+			releaseLock()
+			closeOnce.Do(func() { separateDB.Close() })
 		}
 	case "rw", "read":
 

@@ -157,10 +157,13 @@ The examples in `example_test.go` show the order of locking with the
   function cannot stop every later request. When it runs out, the lock is
   released and the release is logged with the request's tag. The field can
   be changed after the store is made, and `nil` means no limit.
-- **The statement timeout** is set on each new connection with
-  `SET statement_timeout` for `postgres` and
-  `SET SESSION MAX_EXECUTION_TIME` for `mysql`. A store with a statement
-  timeout and any other driver name is refused with an error.
+- **The statement timeout** is set with `SET statement_timeout` for
+  `postgres` and `SET SESSION MAX_EXECUTION_TIME` for `mysql`. A `*sql.DB`
+  is a pool of connections, so `DefaultConnectDBFunc` opens the pool
+  through a connector that runs the `SET` statement on every connection
+  that the pool opens, and every statement therefore has the timeout. A
+  store with a statement timeout and any other driver name is refused with
+  an error.
 - **`DefaultConnectDBFunc`** connects to `sqlite3`, `postgres` and `mysql`
   with `sqlx.ConnectContext`, and to `mock`, which is an in-memory
   [go-sqlmock](https://github.com/DATA-DOG/go-sqlmock) database for tests.
@@ -189,10 +192,14 @@ called to release the connection, and the connection.
 | `RWGetDBWithTimeout` | a new `*sql.DB` with the given statement timeout | `Lock` |
 | `RWGetDBxWithTimeout` | a new `*sqlx.DB` with the given statement timeout | `Lock` |
 
+The connection that `RWGetDBWithTimeout` and `RWGetDBxWithTimeout` open
+belongs to that request alone, and its cancel function closes it after it
+releases the lock. The caller must not use it after it calls cancel.
+
 ## Testing
 
 Run every test, including the examples, with the following command. It
-takes about 26 seconds, because the tests wait for connection retries.
+takes about 28 seconds, because the tests wait for connection retries.
 
     go test ./...
 
@@ -200,7 +207,10 @@ Run them with the race detector with the following command.
 
     go test -race ./...
 
-The tests use the `mock` driver and need no database.
+The tests use the `mock` driver and need no database. The tests of the
+statement timeout in `timeout_test.go` register a driver that records the
+statements of each connection under the names `postgres` and `mysql`, so
+they check the `SET` statements without a database server.
 
 ## Limitations
 
@@ -220,13 +230,6 @@ The tests use the `mock` driver and need no database.
 - **A connection serves only one burst of requests.** The connection of an
   identifier is closed as soon as no request for it remains, and the next
   request opens a new one.
-- **`RWGetDBWithTimeout` and `RWGetDBxWithTimeout` leave their connection
-  open.** They open a new connection, which the cancel function does not
-  close. The caller must close it.
-- **The statement timeout may not cover every statement.** A `*sql.DB` is a
-  pool of connections, and the `SET` statement that applies the timeout
-  runs on one of them. Statements that run on other connections of the
-  pool do not have the timeout.
 - **A statement timeout needs a known driver name.** A store with a
   statement timeout is refused for any driver name other than `postgres`
   and `mysql`, even when a custom connect function would support it.
